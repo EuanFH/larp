@@ -165,6 +165,14 @@ pub fn look_hook_installed() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
+/// Sets the hooked image base [`look_hook_installed`] reads, returning the
+/// previous one to put back. Hold `gyro::TEST_GYRO_LOCK`: the look hook tests
+/// share it.
+#[cfg(test)]
+pub(crate) fn swap_base_for_test(base: usize) -> usize {
+    BASE.swap(base, Ordering::SeqCst)
+}
+
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
 pub fn refresh_radial_wheel_cache() -> bool {
     let open = is_radial_wheel_active();

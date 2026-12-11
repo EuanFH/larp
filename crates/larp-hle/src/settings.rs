@@ -246,15 +246,24 @@ impl Targeting {
     /// back; whether the block changed. A restore written into the block the
     /// title applies (`committed`) has taken; one submitted from `asking`
     /// stays pending until an apply shows the player's values.
+    ///
+    /// Only our Free Aim in the block is put back: the override writes
+    /// nothing else, so any other values are the player's own (a pause-menu
+    /// change landing in the apply that ends the override, or while a
+    /// restore is in flight). They are kept and become what is saved, rather
+    /// than replaced by the values saved before aiming.
     fn restore(&mut self, block: &mut [u8], current: TargetingValues, committed: bool) -> bool {
         self.applied = false;
         match self.saved {
-            Some(orig) if current != orig => {
+            Some(orig) if current == FREE_AIM_VALUES && orig != FREE_AIM_VALUES => {
                 write_targeting(block, orig);
                 self.pending = !committed;
                 true
             }
             _ => {
+                if current != FREE_AIM_VALUES {
+                    self.saved = Some(current);
+                }
                 self.pending = false;
                 false
             }
@@ -2628,6 +2637,114 @@ mod tests {
         let mut t = Targeting::default();
         assert!(!apply_targeting_on_apply(&mut block, &mut t, true));
         assert_eq!(t.saved, Some(FREE_AIM_VALUES));
+    }
+
+    /// The override's riskiest transition: the gyro pad disconnects, gyro
+    /// aiming is turned off, or the Free Aim override is turned off while the
+    /// player is aiming with Free Aim forced. The player's own targeting comes
+    /// back; the saved copy and the restore file never hold the temporary
+    /// Free Aim; and a change the player makes as the override ends (in the
+    /// same apply, or while the restore is still in flight) is kept, not
+    /// replaced by the snapshot taken before aiming.
+    #[test]
+    fn gyro_lost_or_turned_off_while_aiming_restores_and_keeps_later_player_changes() {
+        use crate::gyro::{self, SensorBackend};
+        let _gyro = gyro::TEST_GYRO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_base = crate::mousehook::swap_base_for_test(0x1_4000_0000);
+
+        let dir = std::env::temp_dir().join(format!("larp-targeting-gyro-loss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        let file = restore_path(&settings);
+        let _ = std::fs::remove_file(&file);
+        let on_disk = || std::fs::read_to_string(&file).ok().and_then(|s| parse_restore(&s));
+
+        // A DualSense on SDL3, gyro aiming and its Free Aim on, the player aiming.
+        let aim = || {
+            gyro::set_backend_available(SensorBackend::Sdl3, true, None);
+            gyro::set_backend_sensor_state(SensorBackend::Sdl3, Some("DualSense".to_owned()), true, true, false);
+            gyro::set_enabled(true);
+            gyro::set_free_aim(true);
+            gyro::set_aiming_active(true);
+            assert!(gyro::free_aim_override_active());
+        };
+        let disconnect = || gyro::set_backend_sensor_state(SensorBackend::Sdl3, None, false, false, false);
+
+        let mut block = make_block(1, 4, 1);
+        let mut t = load_targeting(&settings);
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, gyro::free_aim_override_active()));
+
+        let losses: [(&str, &dyn Fn()); 3] = [
+            ("the pad disconnected", &disconnect),
+            ("gyro aiming turned off", &|| gyro::set_enabled(false)),
+            ("its Free Aim turned off", &|| gyro::set_free_aim(false)),
+        ];
+        for (why, lose) in losses {
+            aim();
+            assert!(apply_targeting_on_ask(&mut block, &mut t, gyro::free_aim_override_active()), "{why}");
+            // The title applies the forced block for a few frames.
+            for _ in 0..3 {
+                assert!(!apply_targeting_on_apply(&mut block, &mut t, gyro::free_aim_override_active()), "{why}");
+                sync_restore_file(&settings, &mut t);
+            }
+            assert_eq!(read_targeting(&block), Some(FREE_AIM_VALUES), "{why}");
+            // What is saved is the player's own, never the temporary override.
+            assert_eq!((t.saved, on_disk()), (Some(PARTIAL), Some(PARTIAL)), "{why}");
+
+            lose();
+            assert!(!gyro::free_aim_override_active(), "{why}");
+            assert!(apply_targeting_on_ask(&mut block, &mut t, false), "{why}");
+            assert_eq!(read_targeting(&block), Some(PARTIAL), "{why}");
+            assert!(!apply_targeting_on_apply(&mut block, &mut t, false), "{why}");
+            sync_restore_file(&settings, &mut t);
+            assert_eq!((t.saved, t.applied, t.pending), (Some(PARTIAL), false, false), "{why}");
+            assert!(!file.exists(), "{why}");
+        }
+
+        // The pad disconnects mid-aim and `asking` submits the player's
+        // values; before an apply shows them, the player picks Full Assist in
+        // the pause menu. Their pick stays; the pre-aim snapshot does not
+        // come back over it.
+        aim();
+        assert!(apply_targeting_on_ask(&mut block, &mut t, true));
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, true));
+        disconnect();
+        assert!(apply_targeting_on_ask(&mut block, &mut t, gyro::free_aim_override_active()));
+        assert!(t.pending);
+        write_targeting(&mut block, FULL);
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, false));
+        assert_eq!(read_targeting(&block), Some(FULL));
+        sync_restore_file(&settings, &mut t);
+        assert_eq!((t.saved, t.pending), (Some(FULL), false));
+        assert!(!file.exists());
+
+        // The next aim saves Full Assist, and its end restores Full Assist.
+        aim();
+        assert!(apply_targeting_on_ask(&mut block, &mut t, true));
+        sync_restore_file(&settings, &mut t);
+        assert_eq!(on_disk(), Some(FULL));
+        gyro::set_enabled(false);
+        assert!(apply_targeting_on_ask(&mut block, &mut t, gyro::free_aim_override_active()));
+        assert_eq!(read_targeting(&block), Some(FULL));
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, false));
+
+        // The player's change lands in the same apply that ends the override.
+        aim();
+        assert!(apply_targeting_on_ask(&mut block, &mut t, true));
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, true));
+        disconnect();
+        write_targeting(&mut block, PARTIAL);
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, gyro::free_aim_override_active()));
+        assert_eq!(read_targeting(&block), Some(PARTIAL));
+        sync_restore_file(&settings, &mut t);
+        assert_eq!((t.saved, t.applied, t.pending), (Some(PARTIAL), false, false));
+        assert!(!file.exists());
+
+        gyro::set_backend_available(SensorBackend::Sdl3, false, None);
+        gyro::set_enabled(false);
+        gyro::set_free_aim(true);
+        crate::mousehook::swap_base_for_test(prev_base);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

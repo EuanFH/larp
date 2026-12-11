@@ -48,14 +48,7 @@ pub const MAX_SENSITIVITY: f32 = 5.0;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SENS_BITS: AtomicU32 = AtomicU32::new(DEFAULT_SENSITIVITY.to_bits());
 static FREE_AIM: AtomicBool = AtomicBool::new(true);
-static INVERT_Y_ENV: LazyLock<bool> = LazyLock::new(|| {
-    std::env::var("LARP_GYRO_INVERT_Y").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        )
-    })
-});
+static INVERT_Y_ENV: LazyLock<bool> = LazyLock::new(|| larp_core::switch::on("LARP_GYRO_INVERT_Y"));
 
 /// Accumulated heading and pitch deltas in micro-radians.
 static ACCUM_HEADING: AtomicI64 = AtomicI64::new(0);

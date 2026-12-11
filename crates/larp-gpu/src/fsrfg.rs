@@ -63,22 +63,30 @@ const fn make_version(major: u32, minor: u32, patch: u32) -> u32 {
     (major << 22) | (minor << 12) | patch
 }
 
-/// The version to name in `ffxCreateContextDescFrameGenerationVersion`
-/// ([`negotiate`] of the versions the runtime offers), or why there is none.
+/// The version to name in `ffxCreateContextDescFrameGenerationVersion` for
+/// one creation attempt ([`negotiate`]), or why there is none.
+///
+/// `override_id` is the provider the attempt pins with `ffxOverrideVersion`
+/// (`LARP_FSR_FG_VERSION`, or an older provider
+/// [`create_fg_context_with_fallback`] falls back to): only that provider's
+/// version is negotiated, since it refuses a context naming another.
+/// Unpinned, the runtime picks the provider, so every offered version is
+/// negotiated. `offered` is [`ffx::versions`] of the AMD runtime, queried
+/// once per context; DittoSR answers no version query (`offered` is empty)
+/// and keeps our headers' version.
 ///
 /// A provider refuses a context that names a version it does not offer, with
 /// `FFX_API_RETURN_ERROR_PARAMETER`: under Proton, GE-Proton's FSR 4 driver
 /// shim (`amdxcffx64`) offers frame generation 4.0.1 while these headers are
 /// 4.0.2, and every context was refused. 4.0.2 changed no description used
 /// here (SDK 2.4.0: "refactoring and stability improvements"), so naming an
-/// older offered version is safe. DittoSR answers no version query and keeps
-/// our headers' version.
-fn header_version(library: ffx::Library) -> Result<u32, String> {
-    if library != ffx::Library::Amd {
-        return Ok(HEADERS_VERSION);
-    }
-    let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
-    negotiate(offered.iter().map(|(_, name)| name.as_str()))
+/// older offered version is safe.
+fn attempt_version(override_id: Option<u64>, offered: &[(u64, String)]) -> Result<u32, String> {
+    let names = offered
+        .iter()
+        .filter(|(id, _)| override_id.is_none_or(|pinned| pinned == *id))
+        .map(|(_, name)| name.as_str());
+    negotiate(names)
 }
 
 /// Of the runtime's offered versions (named like `4.0.1 *`; in any order),
@@ -435,16 +443,11 @@ impl Context {
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
         let mut backend = ffx::backend().ok_or("no host device")?;
-        let named = header_version(library)?;
-        if named != HEADERS_VERSION {
-            tracing::info!(
-                named = version_name(named),
-                headers = version_name(HEADERS_VERSION),
-                "FSR frame generation: the runtime's version is older than our headers; the context names the runtime's"
-            );
-        }
-        let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: named };
+        // The version each attempt names is set below ([`attempt_version`]).
+        let mut version = CreateVersion {
+            header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header },
+            version: HEADERS_VERSION,
+        };
         let mut desc = CreateDesc {
             header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
             flags,
@@ -460,6 +463,14 @@ impl Context {
         let requested = std::env::var("LARP_FSR_FG_VERSION").ok();
         let pinned = resolve_fg_version_override(library, requested.as_deref(), &offered);
         let mut handle = create_fg_context_with_fallback(library, pinned.as_ref(), &offered, |override_id| {
+            version.version = attempt_version(override_id, &offered)?;
+            if version.version != HEADERS_VERSION {
+                tracing::info!(
+                    named = version_name(version.version),
+                    headers = version_name(HEADERS_VERSION),
+                    "FSR frame generation: the provider's version is older than our headers; the context names the provider's"
+                );
+            }
             let mut ov = override_id.map(|id| ffx::OverrideVersion {
                 header: Header::new(ffx::OVERRIDE_VERSION),
                 version: id,
@@ -772,5 +783,44 @@ mod tests {
         });
         assert_eq!(res.as_deref(), Ok("ctx-default"));
         assert_eq!(tried, vec![Some(30), None]);
+    }
+
+    /// Each attempt, pinned or not, names a version its provider offers: a
+    /// pinned or fallen-back 3.1.6 provider is not handed 4.0.2.
+    #[test]
+    fn each_attempt_names_its_own_providers_version() {
+        let v = make_version;
+        let offered = vec![(40, "4.0.2 *".to_owned()), (31, "3.1.6".to_owned())];
+        assert_eq!(attempt_version(None, &offered), Ok(HEADERS_VERSION));
+        assert_eq!(attempt_version(Some(31), &offered), Ok(v(3, 1, 6)));
+        assert_eq!(attempt_version(Some(40), &offered), Ok(HEADERS_VERSION));
+        // DittoSR: no versions offered, our headers' version.
+        assert_eq!(attempt_version(None, &[]), Ok(HEADERS_VERSION));
+        // A pinned provider newer than our headers gets no version it does
+        // not offer; the unpinned attempt negotiates across all of them.
+        let newer = vec![(50, "5.0.0 *".to_owned()), (41, "4.0.1".to_owned())];
+        assert!(attempt_version(Some(50), &newer).is_err());
+        assert_eq!(attempt_version(None, &newer), Ok(v(4, 0, 1)));
+
+        // Pinned by LARP_FSR_FG_VERSION=3.1.6.
+        let pinned = resolve_fg_version_override(ffx::Library::Amd, Some("3.1.6"), &offered);
+        assert_eq!(pinned, Some((31, "3.1.6".to_owned())));
+        let mut named = Vec::new();
+        let res = create_fg_context_with_fallback(ffx::Library::Amd, pinned.as_ref(), &offered, |ov| {
+            named.push((ov, attempt_version(ov, &offered)?));
+            Ok::<_, String>("ctx")
+        });
+        assert_eq!(res, Ok("ctx"));
+        assert_eq!(named, vec![(Some(31), v(3, 1, 6))]);
+
+        // Falling back from the default provider to 3.1.6.
+        let mut named = Vec::new();
+        let res = create_fg_context_with_fallback(ffx::Library::Amd, None, &offered, |ov| {
+            let version = attempt_version(ov, &offered)?;
+            named.push((ov, version));
+            if ov.is_none() { Err("FidelityFX 6".to_owned()) } else { Ok("ctx-3.1.6") }
+        });
+        assert_eq!(res, Ok("ctx-3.1.6"));
+        assert_eq!(named, vec![(None, HEADERS_VERSION), (Some(31), v(3, 1, 6))]);
     }
 }

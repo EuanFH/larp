@@ -92,16 +92,26 @@ fn attempt_version(override_id: Option<u64>, offered: &[(u64, String)]) -> Resul
 /// Of the runtime's offered versions (named like `4.0.1 *`; in any order),
 /// the newest not newer than our headers: never a version it does not offer.
 ///
-/// - The query answered nothing usable (no version, or none parses): our
-///   headers' version, for providers that do not implement the query.
+/// - The query answered no version at all: our headers' version, for
+///   providers that do not implement the query.
+/// - It answered names, none of which parses: no context. The provider does
+///   offer versions, and our headers' may not be one of them; naming it
+///   would be a guess.
 /// - It offers versions, none of them ours or older: no version can be named
 ///   that it supports, so there is no context (frame generation stays off,
 ///   the caller says why). Names that do not parse are left out when others
 ///   do: naming a version for them would be a guess.
 fn negotiate<'a>(offered: impl IntoIterator<Item = &'a str>) -> Result<u32, String> {
-    let parsed: Vec<u32> = offered.into_iter().filter_map(parse_version).collect();
-    if parsed.is_empty() {
+    let names: Vec<&str> = offered.into_iter().collect();
+    if names.is_empty() {
         return Ok(HEADERS_VERSION);
+    }
+    let parsed: Vec<u32> = names.iter().copied().filter_map(parse_version).collect();
+    if parsed.is_empty() {
+        return Err(format!(
+            "the runtime offers frame generation {:?}, none of them a version we can read; no version it supports can be named",
+            names
+        ));
     }
     parsed.iter().copied().filter(|&v| v <= HEADERS_VERSION).max().ok_or_else(|| {
         let list: Vec<String> = parsed.iter().map(|&v| version_name(v)).collect();
@@ -156,9 +166,37 @@ fn the_newest_offered_version_not_newer_than_our_headers_is_named() {
     // Newer versions offered, ours not: the newest older one offered.
     assert_eq!(negotiate(["5.0.0 *", "4.0.1"]), Ok(v(4, 0, 1)));
     assert_eq!(negotiate(["5.0.0 *", "?", "3.1.6"]), Ok(v(3, 1, 6)));
-    // The query answered nothing usable: our headers' version.
+    // The query answered no version (not implemented): our headers' version.
     assert_eq!(negotiate([] as [&str; 0]), Ok(HEADERS_VERSION));
-    assert_eq!(negotiate(["?", ""]), Ok(HEADERS_VERSION));
+}
+
+#[test]
+fn malformed_offered_versions_name_nothing() {
+    // The provider answered names, but none we can read: it does offer
+    // versions, and ours may not be one of them, so no context is made
+    // rather than naming our headers' version.
+    let malformed: &[&[&str]] = &[
+        &["?"],
+        &[""],
+        &["?", ""],
+        &["4.0.2-rc *"],
+        &["4.0.1*"],
+        &["4.0", "4"],
+        &["4.0.1.7"],
+        &["v4.0.2", "4.0.x *"],
+        &["9999.0.0"],
+    ];
+    for offered in malformed {
+        let named = negotiate(offered.iter().copied());
+        assert!(named.is_err(), "{offered:?} named {named:?}");
+        assert!(named.unwrap_err().contains("none of them a version we can read"), "{offered:?}");
+    }
+    // One readable name among malformed ones is still used.
+    assert_eq!(negotiate(["?", "4.0.1 *", "4.0.2-rc"]), Ok(make_version(4, 0, 1)));
+    // The pinned provider's own name is malformed: that attempt names nothing.
+    let offered = vec![(40, "4.0.2 *".to_owned()), (7, "beta".to_owned())];
+    assert!(attempt_version(Some(7), &offered).is_err());
+    assert_eq!(attempt_version(None, &offered), Ok(HEADERS_VERSION));
 }
 
 #[test]
@@ -189,15 +227,15 @@ fn a_named_version_is_always_one_the_runtime_offers() {
     for offered in cases {
         let parsed: Vec<u32> = offered.iter().filter_map(|n| parse_version(n)).collect();
         match negotiate(offered.iter().copied()) {
-            // Nothing usable answered: the headers' fallback, and only then.
-            Ok(named) if parsed.is_empty() => assert_eq!(named, HEADERS_VERSION, "{offered:?}"),
+            // Only a version it offers (no case here is an empty answer, the
+            // one time our headers' version is named unoffered).
             Ok(named) => assert!(
                 parsed.contains(&named),
                 "{offered:?} named {}, which it does not offer",
                 version_name(named)
             ),
-            // Refused only when versions are offered and all are newer.
-            Err(_) => assert!(!parsed.is_empty() && parsed.iter().all(|&o| o > HEADERS_VERSION), "{offered:?}"),
+            // Refused only when none can be read or all are newer.
+            Err(_) => assert!(parsed.iter().all(|&o| o > HEADERS_VERSION), "{offered:?}"),
         }
     }
 }
